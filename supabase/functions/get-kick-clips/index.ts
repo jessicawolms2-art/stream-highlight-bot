@@ -1,15 +1,41 @@
 import "https://deno.land/x/xhr@0.1.0/mod.ts";
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { collectChannelClips } from './pagination.ts';
+import { corsHeaders } from 'npm:@supabase/supabase-js@2.120.1/cors';
+import { z } from 'npm:zod@3';
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+const requestSchema = z.object({
+  action: z.enum(['search_channels']).optional(), query: z.string().trim().max(100).optional(),
+  categorySlug: z.string().max(100).optional(), categorySlugs: z.array(z.string().max(100)).max(30).optional(),
+  sortBy: z.enum(['view', 'recent']).optional(),
+  timeFilter: z.enum(['1h', '2h', '3h', '4h', '6h', '12h', 'day', '2days', '3days', 'week', '2weeks', 'month', 'all']).optional(),
+  limit: z.number().int().min(1).max(100).optional(), cursor: z.string().max(1000000).nullish(),
+  language: z.string().max(10).optional(), languages: z.array(z.string().max(10)).max(20).optional(),
+  streamerNames: z.array(z.string().trim().min(1).max(100).regex(/^[a-zA-Z0-9_-]+$/)).max(20).optional(),
+});
 
 const kickHeaders = {
   'Accept': 'application/json',
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
 };
+
+// Repeated filter changes share the same public Kick page, avoiding duplicate requests.
+const pageCache = new Map<string, { expires: number; value: Promise<any> }>();
+async function loadKickPage(url: string, timeout: number) {
+  const cached = pageCache.get(url);
+  if (cached && cached.expires > Date.now()) return await cached.value;
+  if (pageCache.size > 500) pageCache.clear();
+  const value = (async () => {
+    const resp = await fetch(url, { headers: kickHeaders, signal: AbortSignal.timeout(timeout) });
+    if (!resp.ok) throw new Error(`Kick no permitió consultar los clips (${resp.status}). Reintenta en unos minutos.`);
+    const data = await resp.json();
+    if (!Array.isArray(data.clips)) throw new Error('Kick devolvió una respuesta de clips no válida.');
+    return data;
+  })();
+  pageCache.set(url, { expires: Date.now() + 120000, value });
+  try { return await value; }
+  catch (error) { pageCache.delete(url); throw error; }
+}
 
 // Language-specific streamer lists
 const spanishStreamers = [
@@ -142,7 +168,11 @@ serve(async (req) => {
   }
 
   try {
-    const body = await req.json().catch(() => ({}));
+    const parsed = requestSchema.safeParse(await req.json().catch(() => ({})));
+    if (!parsed.success) return new Response(JSON.stringify({ success: false, error: 'Filtros no válidos', fields: parsed.error.flatten() }), {
+      status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+    const body = parsed.data;
     const {
       action, query,
       categorySlug, categorySlugs,
@@ -156,7 +186,7 @@ serve(async (req) => {
     const langList: string[] = languages && languages.length > 0
       ? languages
       : (language ? [language] : ['es']);
-    const streamerList: string[] = streamerNames || [];
+    const streamerList: string[] = [...new Set<string>((streamerNames || []).map((s: string) => s.trim().toLowerCase()))];
 
     // Handle channel search
     if (action === 'search_channels' && query) {
@@ -215,6 +245,7 @@ serve(async (req) => {
     const startTime = Date.now();
     const TIME_BUDGET_MS = 25000;
     const BATCH_SIZE = 20;
+    let channelContinuation: { totalFound: number; nextCursor: string | null; warning?: string } | undefined;
 
     // Time mapping
     const getTimeParam = (filter: string): { kickTime: string; hoursLimit: number } => {
@@ -254,13 +285,17 @@ serve(async (req) => {
 
     const fetchStreamerClips = async (streamer: string): Promise<any[]> => {
       try {
-        const url = `https://kick.com/api/v2/channels/${streamer}/clips?sort=${getSortParam(sortBy)}&time=${timeParams.kickTime}`;
-        const resp = await fetch(url, { headers: kickHeaders });
-        if (resp.ok) {
-          const data = await resp.json();
-          return (data.clips || []).filter((c: any) => isWithinTimeLimit(c.created_at));
-        }
-      } catch {}
+        const result = await collectChannelClips({
+          streamers: [streamer], limit: 40, maxPages: 1, deadline: startTime + 18000,
+          accepts: c => isWithinTimeLimit(c.created_at), compare: () => 0,
+          load: async (_s, upstreamCursor) => {
+            const params = new URLSearchParams({ sort: getSortParam(sortBy), time: timeParams.kickTime });
+            if (upstreamCursor) params.set('cursor', upstreamCursor);
+            return await loadKickPage(`https://kick.com/api/v2/channels/${encodeURIComponent(streamer)}/clips?${params}`, 4000);
+          },
+        });
+        return result.clips;
+      } catch (error) { console.warn(`Could not fetch Kick channel ${streamer}: ${error instanceof Error ? error.message : 'request failed'}`); }
       return [];
     };
 
@@ -286,17 +321,29 @@ serve(async (req) => {
     // CASE 1: Specific streamers requested
     if (streamerList.length > 0) {
       console.log(`Fetching clips from ${streamerList.length} specific streamers`);
-      for (let i = 0; i < streamerList.length; i += BATCH_SIZE) {
-        if (Date.now() - startTime > TIME_BUDGET_MS) break;
-        const batch = streamerList.slice(i, i + BATCH_SIZE);
-        const results = await Promise.all(batch.map(fetchStreamerClips));
-        for (const clips of results) clips.forEach(addClip);
-      }
+      const result = await collectChannelClips({
+        streamers: streamerList, cursor: cursor || undefined, limit: Math.min(100, Math.max(1, Number(limit) || 40)),
+        deadline: startTime + 18000,
+        load: async (streamer, upstreamCursor) => {
+          const params = new URLSearchParams({ sort: getSortParam(sortBy), time: timeParams.kickTime });
+          if (upstreamCursor) params.set('cursor', upstreamCursor);
+          const data = await loadKickPage(`https://kick.com/api/v2/channels/${encodeURIComponent(streamer)}/clips?${params}`,
+            Math.max(1, Math.min(5000, startTime + 22000 - Date.now())));
+          console.log(`Kick channel ${streamer}: ${data.clips.length} clips, continuation: ${Boolean(data.nextCursor)}`);
+          return data;
+        },
+        accepts: clip => isWithinTimeLimit(clip.created_at) && (catList.length === 0 || catList.includes(clip.category?.slug)),
+        compare: sortBy === 'recent'
+          ? (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+          : (a, b) => (b.views || b.view_count || 0) - (a.views || a.view_count || 0),
+      });
+      result.clips.forEach(addClip);
+      channelContinuation = result;
       console.log(`Specific streamer clips: ${allClips.length}`);
     }
 
     // CASE 2: Category filter (with or without language) - fetch from category endpoint
-    if (catList.length > 0) {
+    if (catList.length > 0 && streamerList.length === 0) {
       console.log(`Fetching clips from ${catList.length} categories`);
       for (const cat of catList) {
         if (Date.now() - startTime > TIME_BUDGET_MS) break;
@@ -399,10 +446,10 @@ serve(async (req) => {
     }
 
     // Paginate
-    const startIndex = cursor ? parseInt(cursor, 10) : 0;
+    const startIndex = !channelContinuation && cursor ? parseInt(cursor, 10) : 0;
     const endIndex = startIndex + limit;
     const paginatedClips = filteredClips.slice(startIndex, endIndex);
-    const nextCursor = endIndex < filteredClips.length ? endIndex.toString() : null;
+    const nextCursor = channelContinuation ? channelContinuation.nextCursor : (endIndex < filteredClips.length ? endIndex.toString() : null);
 
     const formattedClips = paginatedClips.map((clip: any) => ({
       id: clip.id || clip.clip_id,
@@ -422,7 +469,7 @@ serve(async (req) => {
       JSON.stringify({
         success: true, clips: formattedClips,
         categories: Array.from(categoriesSet.entries()).map(([slug, name]) => ({ id: slug, name })),
-        totalFound: filteredClips.length, nextCursor,
+        totalFound: channelContinuation?.totalFound ?? filteredClips.length, nextCursor, warning: channelContinuation?.warning,
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );

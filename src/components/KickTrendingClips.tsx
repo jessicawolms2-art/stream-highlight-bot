@@ -125,6 +125,7 @@ const KickTrendingClips = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [selectedLanguages, setSelectedLanguages] = useState<string[]>(['es']);
   const [timeFilter, setTimeFilter] = useState('week');
@@ -147,6 +148,8 @@ const KickTrendingClips = () => {
   
   const observerRef = useRef<IntersectionObserver | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const requestVersionRef = useRef(0);
+  const loadingMoreRef = useRef(false);
 
   const toggleViewedClip = (clip: KickClip, e: React.MouseEvent) => {
     e.preventDefault();
@@ -254,7 +257,10 @@ const KickTrendingClips = () => {
   };
 
   const fetchKickClips = async (reset = true, cursorOverride?: string | null) => {
-    if (reset) { setIsLoading(true); setClips([]); } else { setIsLoadingMore(true); }
+    if (!reset && loadingMoreRef.current) return;
+    const version = reset ? ++requestVersionRef.current : requestVersionRef.current;
+    if (reset) { loadingMoreRef.current = false; setWarning(null); setIsLoadingMore(false); setIsLoading(true); setClips([]); setNextCursor(null); setTotalFound(0); }
+    else { loadingMoreRef.current = true; setIsLoadingMore(true); }
     setError(null);
     const cursorToUse = reset ? undefined : cursorOverride;
     const streamerNames = selectedStreamers.map(s => s.name);
@@ -271,6 +277,7 @@ const KickTrendingClips = () => {
           streamerNames: streamerNames.length > 0 ? streamerNames : undefined,
         }
       });
+      if (version !== requestVersionRef.current) return;
       
       if (error) throw error;
       if (data.error) throw new Error(data.error);
@@ -279,17 +286,24 @@ const KickTrendingClips = () => {
         setClips(data.clips || []);
         setCategories(data.categories || []);
       } else {
-        setClips(prev => [...prev, ...(data.clips || [])]);
+        setClips(prev => Array.from(new Map([...prev, ...(data.clips || [])].map(c => [c.id, c])).values()));
       }
       
       setTotalFound(data.totalFound || 0);
       setNextCursor(data.nextCursor || null);
+      setWarning(data.warning || null);
     } catch (err) {
+      if (version !== requestVersionRef.current) return;
       console.error('Error fetching Kick clips:', err);
-      setError(err instanceof Error ? err.message : 'Error al cargar clips de Kick');
+      const message = err instanceof Error ? err.message : 'Error al cargar clips de Kick';
+      if (!reset && clips.length > 0) setWarning(message);
+      else setError(message);
     } finally {
-      setIsLoading(false);
-      setIsLoadingMore(false);
+      if (version === requestVersionRef.current) {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+        loadingMoreRef.current = false;
+      }
     }
   };
 
@@ -306,12 +320,12 @@ const KickTrendingClips = () => {
   useEffect(() => {
     if (observerRef.current) observerRef.current.disconnect();
     observerRef.current = new IntersectionObserver(
-      (entries) => { if (entries[0].isIntersecting) loadMore(); },
+      (entries) => { if (entries[0].isIntersecting && !warning && selectedStreamers.length === 0) loadMore(); },
       { threshold: 0.1 }
     );
     if (loadMoreRef.current) observerRef.current.observe(loadMoreRef.current);
     return () => { if (observerRef.current) observerRef.current.disconnect(); };
-  }, [loadMore]);
+  }, [loadMore, warning, selectedStreamers.length]);
 
   const categoryOptions: FilterOption[] = categories.map(c => ({ value: c.id, label: c.name }));
 
@@ -345,7 +359,7 @@ const KickTrendingClips = () => {
             <Flame className="h-5 w-5 text-[#53fc18]" />
             <h3 className="text-lg font-semibold text-foreground">Clips Trending Kick</h3>
             {totalFound > 0 && (
-              <Badge variant="secondary" className="text-xs">{totalFound} encontrados</Badge>
+              <Badge variant="secondary" className="text-xs">{totalFound}{nextCursor && selectedStreamers.length > 0 ? '+' : ''} encontrados</Badge>
             )}
           </div>
           <div className="flex items-center gap-2">
@@ -541,7 +555,7 @@ const KickTrendingClips = () => {
           <p className="text-destructive mb-4">{error}</p>
           <Button variant="outline" onClick={() => fetchKickClips(true)}>Reintentar</Button>
         </div>
-      ) : clips.length === 0 ? (
+      ) : clips.length === 0 && !nextCursor ? (
         <div className="text-center py-12 text-muted-foreground">
           <Flame className="h-12 w-12 mx-auto mb-3 opacity-50" />
           <p>No se encontraron clips de Kick con los filtros seleccionados</p>
@@ -549,6 +563,7 @@ const KickTrendingClips = () => {
         </div>
       ) : (
         <>
+          {warning && <p className="text-sm text-muted-foreground mb-4">{warning} Los clips cargados se conservan.</p>}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
             {filteredClips.map((clip, index) => {
               const isViewed = viewedClips.has(clip.id);
@@ -625,6 +640,9 @@ const KickTrendingClips = () => {
               <Button variant="outline" onClick={loadMore} className="border-[#53fc18]/50 hover:bg-[#53fc18]/10">
                 Cargar más clips
               </Button>
+            )}
+            {nextCursor && clips.length === 0 && !isLoadingMore && (
+              <p className="text-sm text-muted-foreground ml-3">Kick aún tiene páginas por revisar.</p>
             )}
             {!nextCursor && clips.length > 0 && (
               <p className="text-sm text-muted-foreground">Has visto todos los clips disponibles ({clips.length} de {totalFound})</p>
